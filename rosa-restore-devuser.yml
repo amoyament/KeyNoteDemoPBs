@@ -1,0 +1,116 @@
+---
+- name: Restore the Dev Spaces demo user if ROSA removed it
+  hosts: localhost
+  connection: local
+  gather_facts: false
+  vars:
+    dev_username: devuser1
+    htpasswd_secret: htpasswd-secret-2sefmnb2kkussop7javoe9tdvm4j74ij
+    htpasswd_namespace: openshift-config
+    oauth_namespace: openshift-authentication
+    api_host: "{{ lookup('env', 'K8S_AUTH_HOST') | regex_replace('/$', '') }}"
+    api_token: "{{ lookup('env', 'K8S_AUTH_API_KEY') }}"
+    dev_password: "{{ lookup('env', 'ROSA_DEVUSER_PASSWORD') }}"
+    verify_ssl: "{{ lookup('env', 'K8S_AUTH_VERIFY_SSL') | default('true', true) | bool }}"
+
+  tasks:
+    - name: Require the ROSA credential injected by AAP
+      ansible.builtin.assert:
+        that:
+          - api_host | length > 0
+          - api_token | length > 0
+          - dev_password | length > 0
+        fail_msg: >-
+          Attach the apd-rosa-demo credential. The job needs K8S_AUTH_HOST,
+          K8S_AUTH_API_KEY, and ROSA_DEVUSER_PASSWORD.
+
+    - name: Ensure htpasswd is available
+      ansible.builtin.command: htpasswd -h
+      register: htpasswd_check
+      changed_when: false
+      failed_when: false
+      no_log: true
+
+    - name: Install htpasswd when the execution environment does not have it
+      ansible.builtin.dnf:
+        name: httpd-tools
+        state: present
+      when: htpasswd_check.rc != 0
+
+    - name: Read the current login file
+      ansible.builtin.uri:
+        url: "{{ api_host }}/api/v1/namespaces/{{ htpasswd_namespace }}/secrets/{{ htpasswd_secret }}"
+        method: GET
+        headers:
+          Authorization: "Bearer {{ api_token }}"
+        return_content: true
+        status_code: 200
+        validate_certs: "{{ verify_ssl }}"
+      register: login_secret
+      no_log: true
+
+    - name: Check whether the demo user is already present
+      ansible.builtin.set_fact:
+        login_lines: "{{ (login_secret.json.data.htpasswd | b64decode).splitlines() }}"
+      no_log: true
+
+    - name: Demo user is already in the login file
+      ansible.builtin.debug:
+        msg: "{{ dev_username }} is present. No change."
+      when: login_lines | select('match', '^' ~ dev_username ~ ':') | list | length > 0
+
+    - name: Add the demo user back
+      when: login_lines | select('match', '^' ~ dev_username ~ ':') | list | length == 0
+      block:
+        - name: Hash the demo password
+          ansible.builtin.command: htpasswd -nbB {{ dev_username }} {{ dev_password }}
+          register: hashed_user
+          changed_when: false
+          no_log: true
+
+        - name: Build the updated login file
+          ansible.builtin.set_fact:
+            updated_login: "{{ (login_lines + [hashed_user.stdout]) | join('\n') ~ '\n' }}"
+          no_log: true
+
+        - name: Write the login file back
+          ansible.builtin.uri:
+            url: "{{ api_host }}/api/v1/namespaces/{{ htpasswd_namespace }}/secrets/{{ htpasswd_secret }}"
+            method: PATCH
+            headers:
+              Authorization: "Bearer {{ api_token }}"
+              Content-Type: application/merge-patch+json
+            body_format: json
+            body:
+              data:
+                htpasswd: "{{ updated_login | b64encode }}"
+            status_code: 200
+            validate_certs: "{{ verify_ssl }}"
+          no_log: true
+
+        - name: Find the OpenShift login pods
+          ansible.builtin.uri:
+            url: "{{ api_host }}/api/v1/namespaces/{{ oauth_namespace }}/pods?labelSelector=app%3Doauth-openshift"
+            method: GET
+            headers:
+              Authorization: "Bearer {{ api_token }}"
+            return_content: true
+            status_code: 200
+            validate_certs: "{{ verify_ssl }}"
+          register: oauth_pods
+
+        - name: Restart the OpenShift login pods so they load the new user
+          ansible.builtin.uri:
+            url: "{{ api_host }}/api/v1/namespaces/{{ oauth_namespace }}/pods/{{ item.metadata.name }}"
+            method: DELETE
+            headers:
+              Authorization: "Bearer {{ api_token }}"
+            status_code: [200, 202]
+            validate_certs: "{{ verify_ssl }}"
+          loop: "{{ oauth_pods.json.items }}"
+          loop_control:
+            label: "{{ item.metadata.name }}"
+
+        - name: Demo user restored
+          ansible.builtin.debug:
+            msg: "{{ dev_username }} was missing and has been added back."
