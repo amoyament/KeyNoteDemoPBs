@@ -24,19 +24,6 @@
           Attach the apd-rosa-demo credential. The job needs K8S_AUTH_HOST,
           K8S_AUTH_API_KEY, and ROSA_DEVUSER_PASSWORD.
 
-    - name: Ensure htpasswd is available
-      ansible.builtin.command: htpasswd -h
-      register: htpasswd_check
-      changed_when: false
-      failed_when: false
-      no_log: true
-
-    - name: Install htpasswd when the execution environment does not have it
-      ansible.builtin.dnf:
-        name: httpd-tools
-        state: present
-      when: htpasswd_check.rc != 0
-
     - name: Read the current login file
       ansible.builtin.uri:
         url: "{{ api_host }}/api/v1/namespaces/{{ htpasswd_namespace }}/secrets/{{ htpasswd_secret }}"
@@ -62,6 +49,20 @@
     - name: Add the demo user back
       when: login_lines | select('match', '^' ~ dev_username ~ ':') | list | length == 0
       block:
+        - name: Ensure htpasswd is available
+          ansible.builtin.shell: |
+            set -euo pipefail
+            if command -v htpasswd >/dev/null 2>&1; then
+              exit 0
+            fi
+            if command -v dnf >/dev/null 2>&1; then
+              dnf install -y httpd-tools
+            else
+              microdnf install -y httpd-tools
+            fi
+          args:
+            executable: /bin/bash
+
         - name: Hash the demo password
           ansible.builtin.command: htpasswd -nbB {{ dev_username }} {{ dev_password }}
           register: hashed_user
@@ -70,7 +71,7 @@
 
         - name: Build the updated login file
           ansible.builtin.set_fact:
-            updated_login: "{{ (login_lines + [hashed_user.stdout]) | join('\n') ~ '\n' }}"
+            updated_login: "{{ (login_lines + [hashed_user.stdout | regex_replace('\\$2[ab]\\$', '$2y$')]) | join('\n') ~ '\n' }}"
           no_log: true
 
         - name: Write the login file back
@@ -113,4 +114,4 @@
 
         - name: Demo user restored
           ansible.builtin.debug:
-            msg: "{{ dev_username }} was missing and has been added back."
+            msg: "{{ dev_username }} was missing and has been added back. OpenShift login pods are restarting."
