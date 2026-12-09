@@ -71,7 +71,7 @@
 
         - name: Build the updated login file
           ansible.builtin.set_fact:
-            updated_login: "{{ (login_lines + [hashed_user.stdout | regex_replace('\\$2[ab]\\$', '$2y$')]) | join('\n') ~ '\n' }}"
+            updated_login: '{{ (login_lines + [hashed_user.stdout | regex_replace("\$2[ab]\$", "$2y$")]) | join("\n") ~ "\n" }}'
           no_log: true
 
         - name: Write the login file back
